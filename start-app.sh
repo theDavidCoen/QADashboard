@@ -6,8 +6,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
-# WebKitGTK on Wayland can paint a blank white surface without this.
-export WEBKIT_DISABLE_COMPOSITING_MODE="${WEBKIT_DISABLE_COMPOSITING_MODE:-1}"
+# Default OFF: compositing-disabled mode leaves WebCodecs canvases black.
+# Set WEBKIT_DISABLE_COMPOSITING_MODE=1 only if the window is a blank white surface.
+export WEBKIT_DISABLE_COMPOSITING_MODE="${WEBKIT_DISABLE_COMPOSITING_MODE:-0}"
 
 notify() {
   if command -v notify-send >/dev/null 2>&1; then
@@ -26,6 +27,10 @@ if [[ -f .venv/pyvenv.cfg ]] && grep -q '^include-system-site-packages = false$'
 fi
 
 if ! .venv/bin/python -c "import webview" 2>/dev/null; then
+  .venv/bin/pip install -r requirements.txt
+fi
+# Chromium shell deps (optional but preferred for live H.264 like Chrome).
+if ! .venv/bin/python -c "from PyQt6.QtWebEngineWidgets import QWebEngineView" 2>/dev/null; then
   .venv/bin/pip install -r requirements.txt
 fi
 

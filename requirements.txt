@@ -7,3 +7,7 @@ pymobiledevice3>=10.3.1
 Pillow>=10.0
 cryptography>=42
 pywebview>=5.0
+# Chromium desktop shell (same H.264/WebCodecs path as Chrome). Falls back to WebKitGTK.
+QtPy>=2.4
+PyQt6>=6.6
+PyQt6-WebEngine>=6.6

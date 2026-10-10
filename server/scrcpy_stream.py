@@ -23,6 +23,16 @@ PORT_RANGE = range(27183, 27200)
 
 _active_streams: dict[str, "ScrcpyStream"] = {}
 _active_streams_lock = threading.Lock()
+# Serialize scrcpy server bring-up across devices. Parallel MediaCodec + adb on a
+# shared USB hub can stall the first video packet on some OEMs (e.g. Xiaomi HyperOS)
+# for many seconds while Samsung already paints.
+_start_lock = threading.Lock()
+# While a device is warming up (until its first video packet), pause *other* streams'
+# video reads so USB bandwidth is available for the new encoder.
+_warmup_gate = threading.Event()
+_warmup_gate.set()
+_warmup_owner: str | None = None
+_warmup_owner_lock = threading.Lock()
 
 
 def get_active_stream(serial: str) -> "ScrcpyStream | None":
@@ -68,6 +78,7 @@ class ScrcpyStream:
         self._control_lock = asyncio.Lock()
         self._control_send_lock = threading.Lock()
         self._server_log = ""
+        self._prime_packet: bytes | None = None
 
     @property
     def server_jar(self) -> str:
@@ -88,15 +99,46 @@ class ScrcpyStream:
         cmd = ["adb", "-s", self.serial, *args]
         return subprocess.run(cmd, capture_output=True, text=True, check=check)
 
+    def _ensure_server_jar(self, jar: Path) -> None:
+        """Push scrcpy-server only when missing or size differs (saves USB during multi-start)."""
+        remote = "/data/local/tmp/scrcpy-server.jar"
+        local_size = jar.stat().st_size
+        probe = self._run_adb(
+            "shell",
+            f"stat -c %s {remote} 2>/dev/null || echo missing",
+            check=False,
+        )
+        remote_size = (probe.stdout or "").strip().splitlines()
+        remote_size_s = remote_size[-1].strip() if remote_size else ""
+        if remote_size_s.isdigit() and int(remote_size_s) == local_size:
+            return
+        push = self._run_adb("push", str(jar), remote, check=False)
+        if push.returncode != 0:
+            detail = (push.stderr or push.stdout or "").strip()
+            raise RuntimeError(f"adb push scrcpy-server failed: {detail or push.returncode}")
+
     def _start_blocking(self) -> None:
+        global _warmup_owner
+        with _start_lock:
+            with _warmup_owner_lock:
+                _warmup_owner = self.serial
+                _warmup_gate.clear()
+            try:
+                self._start_blocking_locked()
+                # Hold the USB quiet window until the first video packet arrives.
+                self._prime_packet = self._read_packet()
+            finally:
+                with _warmup_owner_lock:
+                    if _warmup_owner == self.serial:
+                        _warmup_owner = None
+                        _warmup_gate.set()
+
+    def _start_blocking_locked(self) -> None:
         jar = Path(self.server_jar)
         if not jar.exists():
             raise FileNotFoundError(f"scrcpy server jar not found: {jar}")
 
-        push = self._run_adb("push", str(jar), "/data/local/tmp/scrcpy-server.jar", check=False)
-        if push.returncode != 0:
-            detail = (push.stderr or push.stdout or "").strip()
-            raise RuntimeError(f"adb push scrcpy-server failed: {detail or push.returncode}")
+        self._ensure_server_jar(jar)
 
         self._run_adb("shell", "pkill -f com.genymobile.scrcpy.Server || true", check=False)
 
@@ -154,8 +196,9 @@ class ScrcpyStream:
                 f"max_size={max_size}",
                 f"max_fps={max_fps}",
                 f"video_bit_rate={bit_rate}",
-                # Realtime MediaCodec priority (0) reduces encoder buffering on device.
-                "video_codec_options=priority=0",
+                # priority=0: realtime encode. i-frame-interval=1: faster first paint on
+                # HyperOS / slow MediaCodec bring-up (Samsung is usually fine either way).
+                "video_codec_options=priority=0,i-frame-interval=1",
                 "log_level=info",
                 "tunnel_forward=true" if self._tunnel_forward else "",
             ]
@@ -248,6 +291,10 @@ class ScrcpyStream:
 
     async def stream_packets(self):
         loop = asyncio.get_running_loop()
+        if self._prime_packet is not None:
+            primed = self._prime_packet
+            self._prime_packet = None
+            yield primed
         while not self._closed:
             packet = await loop.run_in_executor(None, self._read_packet)
             if packet is None:
@@ -257,6 +304,14 @@ class ScrcpyStream:
     def _read_packet(self) -> bytes | None:
         if self._closed or self._video_sock is None:
             return None
+        # Yield USB to a device that is still waiting for its first frame.
+        if not _warmup_gate.is_set():
+            with _warmup_owner_lock:
+                owner = _warmup_owner
+            if owner is not None and owner != self.serial:
+                _warmup_gate.wait(timeout=15.0)
+                if self._closed or self._video_sock is None:
+                    return None
         try:
             header = self._recv_exact(self._video_sock, PACKET_HEADER_SIZE)
         except (ConnectionError, OSError):

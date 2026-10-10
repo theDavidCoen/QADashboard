@@ -178,9 +178,34 @@ function disarmKeyboard(deviceId: string, stream: HTMLElement, statusEl: HTMLEle
   }
 }
 
-function wsUrl(deviceId: string): string {
+function isWebKitEngine(): boolean {
+  return (
+    /\bAppleWebKit\b/i.test(navigator.userAgent) &&
+    !/\bChrom(e|ium)\b/i.test(navigator.userAgent)
+  );
+}
+
+/** Qt WebEngine often exposes VideoDecoder but cannot decode H.264 (no proprietary codecs). */
+async function h264WebCodecsSupported(): Promise<boolean> {
+  if (!("VideoDecoder" in window)) return false;
+  try {
+    const result = await VideoDecoder.isConfigSupported({
+      codec: "avc1.64001F",
+      codedWidth: 720,
+      codedHeight: 1280,
+      optimizeForLatency: true,
+    });
+    return Boolean(result.supported);
+  } catch {
+    return false;
+  }
+}
+
+function wsUrl(deviceId: string, display?: "h264" | "jpeg"): string {
   const protocol = window.location.protocol === "https:" ? "wss" : "ws";
-  return `${protocol}://${window.location.host}/ws/stream/${encodeURIComponent(deviceId)}`;
+  const base = `${protocol}://${window.location.host}/ws/stream/${encodeURIComponent(deviceId)}`;
+  if (display === "jpeg") return `${base}?display=jpeg`;
+  return base;
 }
 
 export function DeviceStream({
@@ -216,9 +241,36 @@ export function DeviceStream({
     /** After dropping late deltas, wait for a keyframe so the decoder stays consistent. */
     let awaitKeyAfterDrop = false;
     let canvasCtx: CanvasRenderingContext2D | null = null;
+    const webkit = isWebKitEngine();
+    let objectUrl: string | null = null;
+    /** Last SPS/PPS config packet — used to recover after WebKit decode errors. */
+    let lastConfigPayload: Uint8Array | null = null;
+    let lastSps: Uint8Array | null = null;
+    let lastPps: Uint8Array | null = null;
+    let blackStreak = 0;
+    let paintInFlight = false;
+    let pendingFrame: VideoFrame | null = null;
+    /** Avoid infinite recreate loops when the decoder keeps failing. */
+    let decodeErrorRetries = 0;
+    /** WebKit MJPEG: coalesce paints so ObjectURL/img thrash cannot freeze the UI. */
+    let jpegPaintInFlight = false;
+    let pendingJpeg: Uint8Array | null = null;
 
     const setStatus = (text: string) => {
       status.textContent = text;
+    };
+
+    const markLive = (surface: "canvas" | "img" = "canvas") => {
+      // JPEG/WebKit paints into <img>; flipping to an empty canvas made Live look black
+      // even though MJPEG bytes were arriving (~27MB on the wire).
+      if (surface === "img") {
+        img.hidden = false;
+        canvas.hidden = true;
+      } else {
+        canvas.hidden = false;
+        img.hidden = true;
+      }
+      setStatus("Live · hover or click for keyboard");
     };
 
     const closeDecoder = () => {
@@ -233,16 +285,235 @@ export function DeviceStream({
       configured = false;
       awaitKeyAfterDrop = false;
       canvasCtx = null;
+      if (pendingFrame) {
+        try {
+          pendingFrame.close();
+        } catch {
+          /* ignore */
+        }
+        pendingFrame = null;
+      }
     };
 
     const ensureCanvasCtx = () => {
       if (!canvasCtx) {
-        // desynchronized: hint the browser to skip compositing sync (lower display latency).
-        canvasCtx =
-          canvas.getContext("2d", { desynchronized: true, alpha: false }) ??
-          canvas.getContext("2d");
+        if (webkit) {
+          // willReadFrequently: copyTo/putImageData path + black-frame sampling.
+          canvasCtx =
+            canvas.getContext("2d", { alpha: false, willReadFrequently: true }) ??
+            canvas.getContext("2d", { alpha: false }) ??
+            canvas.getContext("2d");
+        } else {
+          // desynchronized: lower display latency on Chromium; unsafe on WebKitGTK.
+          canvasCtx =
+            canvas.getContext("2d", { desynchronized: true, alpha: false }) ??
+            canvas.getContext("2d");
+        }
       }
       return canvasCtx;
+    };
+
+    const resizeCanvasToFrame = (fw: number, fh: number) => {
+      if (fw > 0 && fh > 0 && (fw !== canvas.width || fh !== canvas.height)) {
+        canvas.width = fw;
+        canvas.height = fh;
+        videoSizeRef.current = { width: fw, height: fh };
+        canvasCtx = null;
+      }
+    };
+
+    const sampleLooksBlack = (ctx: CanvasRenderingContext2D) => {
+      try {
+        const x = Math.max(0, (canvas.width >> 1) - 2);
+        const y = Math.max(0, (canvas.height >> 1) - 2);
+        const data = ctx.getImageData(x, y, 4, 4).data;
+        let sum = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          sum += data[i] + data[i + 1] + data[i + 2];
+        }
+        return sum < 64; // nearly black 4x4
+      } catch {
+        return false;
+      }
+    };
+
+    const paintFrameChromium = (frame: VideoFrame) => {
+      const fw = frame.displayWidth || frame.codedWidth;
+      const fh = frame.displayHeight || frame.codedHeight;
+      resizeCanvasToFrame(fw, fh);
+      const ctx = ensureCanvasCtx();
+      if (ctx) ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+      frame.close();
+      markLive();
+    };
+
+    const paintFrameWebKit = async (frame: VideoFrame) => {
+      const fw = frame.displayWidth || frame.codedWidth;
+      const fh = frame.displayHeight || frame.codedHeight;
+      resizeCanvasToFrame(fw, fh);
+      const ctx = ensureCanvasCtx();
+      if (!ctx) {
+        frame.close();
+        return;
+      }
+
+      let painted = false;
+
+      // WebKitGTK probe (2.54): drawImage(VideoFrame) and copyTo(RGBA/NV12) yield black/zeros.
+      // createImageBitmap(frame) + drawImage(bitmap) is the path that actually has pixels.
+      try {
+        const bitmap = await createImageBitmap(frame);
+        ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        bitmap.close();
+        painted = true;
+      } catch {
+        try {
+          ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+          painted = true;
+        } catch {
+          painted = false;
+        }
+      }
+
+      frame.close();
+      if (!painted) return;
+
+      if (sampleLooksBlack(ctx)) {
+        blackStreak += 1;
+        if (blackStreak > 90) {
+          setStatus("WebKit: frames black (paint)");
+        }
+      } else {
+        blackStreak = 0;
+        decodeErrorRetries = 0;
+        markLive();
+      }
+    };
+
+    const enqueueWebKitFrame = (frame: VideoFrame) => {
+      if (paintInFlight) {
+        if (pendingFrame) {
+          try {
+            pendingFrame.close();
+          } catch {
+            /* ignore */
+          }
+        }
+        pendingFrame = frame;
+        return;
+      }
+      paintInFlight = true;
+      void paintFrameWebKit(frame).finally(() => {
+        paintInFlight = false;
+        if (pendingFrame && !closed) {
+          const next = pendingFrame;
+          pendingFrame = null;
+          enqueueWebKitFrame(next);
+        }
+      });
+    };
+
+    const paintFrame = (frame: VideoFrame) => {
+      if (webkit) {
+        enqueueWebKitFrame(frame);
+        return;
+      }
+      paintFrameChromium(frame);
+    };
+
+    const paintJpeg = (payload: Uint8Array) => {
+      // Copy: WS buffers may be reused.
+      const bytes = payload.slice();
+
+      // Coalesce: under load, keep only the latest JPEG (still images were from
+      // stacking ObjectURL/<img> loads slower than the wire).
+      if (jpegPaintInFlight) {
+        pendingJpeg = bytes;
+        return;
+      }
+      jpegPaintInFlight = true;
+
+      const finish = () => {
+        jpegPaintInFlight = false;
+        if (closed) {
+          pendingJpeg = null;
+          return;
+        }
+        if (pendingJpeg) {
+          const next = pendingJpeg;
+          pendingJpeg = null;
+          paintJpeg(next);
+        }
+      };
+
+      const blob = new Blob([bytes], { type: "image/jpeg" });
+
+      const paintBitmap = (bitmap: ImageBitmap) => {
+        if (closed) {
+          bitmap.close();
+          finish();
+          return;
+        }
+        if (bitmap.width > 0 && bitmap.height > 0) {
+          if (bitmap.width !== canvas.width || bitmap.height !== canvas.height) {
+            canvas.width = bitmap.width;
+            canvas.height = bitmap.height;
+            canvasCtx = null;
+          }
+          videoSizeRef.current = { width: bitmap.width, height: bitmap.height };
+        }
+        const ctx = ensureCanvasCtx();
+        if (ctx) ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        bitmap.close();
+        markLive("canvas");
+        finish();
+      };
+
+      const paintViaImg = () => {
+        const prev = objectUrl;
+        const url = URL.createObjectURL(blob);
+        objectUrl = url;
+        img.onload = () => {
+          if (prev) URL.revokeObjectURL(prev);
+          if (!closed) {
+            if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+              videoSizeRef.current = { width: img.naturalWidth, height: img.naturalHeight };
+            }
+            markLive("img");
+          }
+          finish();
+        };
+        img.onerror = () => {
+          if (!closed) setStatus("JPEG decode failed");
+          finish();
+        };
+        img.src = url;
+        img.hidden = false;
+        canvas.hidden = true;
+      };
+
+      // JPEG→ImageBitmap→canvas works on WebKitGTK (unlike VideoFrame). Prefer it
+      // so the desktop updates every frame instead of stalling on <img> loads.
+      if (typeof createImageBitmap === "function") {
+        void createImageBitmap(blob).then(paintBitmap).catch(paintViaImg);
+        return;
+      }
+      paintViaImg();
+    };
+
+    const onDecoderError = (err: DOMException) => {
+      setStatus(`Decoder: ${err.message}`);
+      configured = false;
+      if (!webkit || closed || !lastConfigPayload || decodeErrorRetries >= 2) return;
+      decodeErrorRetries += 1;
+      const { width, height } = videoSizeRef.current;
+      // WebKit leaves the decoder unusable after a decode error — recreate + AVCC reconfigure.
+      closeDecoder();
+      videoSizeRef.current = { width: 0, height: 0 };
+      ensureDecoder(width, height);
+      if (lastConfigPayload) configureFromConfigPacket(lastConfigPayload);
+      awaitKeyAfterDrop = true;
+      setStatus("WebKit: recovering decoder…");
     };
 
     const ensureDecoder = (width: number, height: number) => {
@@ -261,48 +532,47 @@ export function DeviceStream({
       canvasCtx = null;
       decoder = new VideoDecoder({
         output(frame) {
-          const fw = frame.displayWidth || frame.codedWidth;
-          const fh = frame.displayHeight || frame.codedHeight;
-          if (fw > 0 && fh > 0 && (fw !== canvas.width || fh !== canvas.height)) {
-            canvas.width = fw;
-            canvas.height = fh;
-            videoSizeRef.current = { width: fw, height: fh };
-            canvasCtx = null;
-          }
-          const ctx = ensureCanvasCtx();
-          if (ctx) {
-            ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
-          }
-          frame.close();
-          setStatus("Live · hover or click for keyboard");
+          paintFrame(frame);
         },
         error(err) {
-          setStatus(`Decoder: ${err.message}`);
+          onDecoderError(err);
         },
       });
     };
 
     const configureFromConfigPacket = (payload: Uint8Array) => {
       if (!decoder) return;
+      lastConfigPayload = payload.slice();
       const nals = splitAnnexB(payload);
       const sps = nals.find((nal) => (nal[0] & 0x1f) === 7);
       const pps = nals.find((nal) => (nal[0] & 0x1f) === 8);
       if (!sps || !pps) return;
+      lastSps = sps;
+      lastPps = pps;
 
       try {
         if (configured && decoder.state === "configured") {
           decoder.reset();
         }
-        decoder.configure({
+        // WebKitGTK requires avcC description + length-prefixed (AVCC) NALs.
+        // Annex-B without description configures but then fails with "Decode error".
+        const config: VideoDecoderConfig = {
           codec: codecFromSps(sps),
           codedWidth: canvas.width || 1080,
           codedHeight: canvas.height || 1920,
           description: buildAvcDescription(sps, pps),
           optimizeForLatency: true,
-          hardwareAcceleration: "prefer-hardware",
-        });
+        };
+        if (!webkit) {
+          config.hardwareAcceleration = "prefer-hardware";
+        } else if (decodeErrorRetries === 0) {
+          config.hardwareAcceleration = "prefer-software";
+        }
+        // Second recovery attempt: omit hardwareAcceleration hint entirely.
+        decoder.configure(config);
         configured = true;
-        awaitKeyAfterDrop = false;
+        awaitKeyAfterDrop = true; // next packet must be a keyframe
+        blackStreak = 0;
       } catch (err) {
         configured = false;
         setStatus(`Decoder: ${err instanceof Error ? err.message : "configure failed"}`);
@@ -350,13 +620,19 @@ export function DeviceStream({
         if (!isKey) return;
         awaitKeyAfterDrop = false;
       }
+      // Always AVCC when description is set (Chromium + WebKitGTK).
+      const data = annexBToAvcc(payload);
       const chunk = new EncodedVideoChunk({
         type: isKey ? "key" : "delta",
         timestamp: performance.now() * 1000,
-        data: annexBToAvcc(payload),
+        data,
       });
       if (decoder.state === "configured") {
-        decoder.decode(chunk);
+        try {
+          decoder.decode(chunk);
+        } catch (err) {
+          setStatus(`Decoder: ${err instanceof Error ? err.message : "decode failed"}`);
+        }
       }
     };
 
@@ -691,14 +967,36 @@ export function DeviceStream({
       setStatus("Pasting from host clipboard…");
     };
 
-    const socket = new WebSocket(wsUrl(deviceId));
-    socketRef.current = socket;
-    socket.binaryType = "arraybuffer";
-    setStatus("Connecting…");
+    // Prefer H.264/WebCodecs when the engine can actually decode AVC (Google Chrome).
+    // WebKitGTK paints black; Qt WebEngine often reports VideoDecoder but lacks H.264
+    // proprietary codecs → "H.264 decoding is not supported". Those use MJPEG.
+    let displayMode: "h264" | "jpeg" = "h264";
+    let socket: WebSocket | null = null;
 
-    socket.onopen = () => setStatus("Streaming…");
+    const attachSocket = (mode: "h264" | "jpeg") => {
+      displayMode = mode;
+      const next = new WebSocket(wsUrl(deviceId, mode));
+      socketRef.current = next;
+      socket = next;
+      next.binaryType = "arraybuffer";
+      setStatus("Connecting…");
+      next.onopen = () =>
+        setStatus(mode === "jpeg" ? "MJPEG preview…" : "Streaming…");
+      next.onerror = () => setStatus("Connection error");
+      next.onclose = () => {
+        const current = status.textContent ?? "";
+        if (
+          !current.startsWith("scrcpy") &&
+          !current.includes("failed") &&
+          !current.includes("Decoder")
+        ) {
+          setStatus("Disconnected");
+        }
+      };
+      next.onmessage = onSocketMessage;
+    };
 
-    socket.onmessage = (event) => {
+    const onSocketMessage = (event: MessageEvent) => {
       if (closed) return;
 
       if (typeof event.data === "string") {
@@ -734,39 +1032,72 @@ export function DeviceStream({
         return;
       }
 
-      const buffer = new Uint8Array(event.data as ArrayBuffer);
-      const type = buffer[0];
+      const handleBinary = (buffer: Uint8Array) => {
+        const type = buffer[0];
 
-      if (type === MSG_CONFIG) {
-        const view = new DataView(buffer.buffer, buffer.byteOffset + 1, 8);
-        ensureDecoder(view.getUint32(0), view.getUint32(4));
-        return;
-      }
-
-      if (type === MSG_VIDEO) {
-        canvas.hidden = false;
-        img.hidden = true;
-        const flags = buffer[1];
-        const payload = buffer.subarray(2);
-        const isConfig = (flags & 0x01) !== 0;
-        const isKey = (flags & 0x02) !== 0;
-
-        if (isConfig) {
-          configureFromConfigPacket(payload);
+        if (type === MSG_CONFIG) {
+          const view = new DataView(buffer.buffer, buffer.byteOffset + 1, 8);
+          const width = view.getUint32(0);
+          const height = view.getUint32(4);
+          videoSizeRef.current = { width, height };
+          if (displayMode === "h264") {
+            ensureDecoder(width, height);
+          }
           return;
         }
-        if (!configured) return;
-        decodeVideoPacket(payload, isKey);
+
+        if (type === MSG_JPEG) {
+          paintJpeg(buffer.subarray(1));
+          return;
+        }
+
+        if (type === MSG_VIDEO) {
+          if (displayMode === "jpeg") return;
+          canvas.hidden = false;
+          img.hidden = true;
+          const flags = buffer[1];
+          const payload = buffer.subarray(2);
+          const isConfig = (flags & 0x01) !== 0;
+          const isKey = (flags & 0x02) !== 0;
+
+          if (isConfig) {
+            configureFromConfigPacket(payload);
+            return;
+          }
+          if (!configured) return;
+          decodeVideoPacket(payload, isKey);
+        }
+      };
+
+      // WebKit may deliver Blob even with binaryType=arraybuffer after backpressure.
+      const raw = event.data;
+      if (raw instanceof ArrayBuffer) {
+        handleBinary(new Uint8Array(raw));
+        return;
+      }
+      if (typeof Blob !== "undefined" && raw instanceof Blob) {
+        void raw.arrayBuffer().then((ab) => {
+          if (!closed) handleBinary(new Uint8Array(ab));
+        });
+        return;
+      }
+      if (ArrayBuffer.isView(raw)) {
+        handleBinary(
+          new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength),
+        );
       }
     };
 
-    socket.onerror = () => setStatus("Connection error");
-    socket.onclose = () => {
-      const current = status.textContent ?? "";
-      if (!current.startsWith("scrcpy") && !current.includes("failed") && !current.includes("Decoder")) {
-        setStatus("Disconnected");
+    void (async () => {
+      if (closed) return;
+      if (webkit) {
+        attachSocket("jpeg");
+        return;
       }
-    };
+      const h264Ok = await h264WebCodecsSupported();
+      if (closed) return;
+      attachSocket(h264Ok ? "h264" : "jpeg");
+    })();
 
     stream.addEventListener("pointerdown", onPointerDown);
     stream.addEventListener("pointermove", onPointerMove);
@@ -799,6 +1130,7 @@ export function DeviceStream({
       stream.classList.remove("is-keyboard-hot");
       socket.close();
       socketRef.current = null;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
       if (decoder && decoder.state !== "closed") {
         decoder.close();
       }

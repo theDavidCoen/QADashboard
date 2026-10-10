@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import atexit
+import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -13,8 +15,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB_DIST = ROOT / "web" / "dist"
-# Must match desktop file basename (it.davidcoen.qa-dashboard.desktop) for GNOME/Dash.
+# WebKitGTK Gtk.Application id (it.davidcoen.qa-dashboard.desktop).
 APP_ID = "it.davidcoen.qa-dashboard"
+# Chromium Wayland app_id for --app=http://127.0.0.1:9470/ (dock matching).
+CHROME_APP_CLASS = "Chrome-127.0.0.1__-Default"
 ICON_CANDIDATES = (
     Path.home() / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps" / "qa-dashboard.png",
     Path.home() / ".local" / "share" / "icons" / "hicolor" / "scalable" / "apps" / "qa-dashboard.svg",
@@ -175,13 +179,103 @@ def _ensure_server(host: str, port: int, base: str) -> bool:
     return True
 
 
-def main() -> int:
-    if not (WEB_DIST / "index.html").is_file():
-        msg = "Frontend not built. Run: cd web && npm run build"
-        print(msg, file=sys.stderr)
-        _notify("QA Dashboard", msg)
-        return 1
+def _find_chrome() -> str | None:
+    for name in (
+        "google-chrome-stable",
+        "google-chrome",
+        "chromium",
+        "chromium-browser",
+        "brave-browser",
+    ):
+        path = shutil.which(name)
+        if path:
+            return path
+    return None
 
+
+def _pick_gui() -> str:
+    """Pick the desktop UI engine.
+
+    Preference:
+    1. Google Chrome / Chromium ``--app=`` — real H.264/WebCodecs (same as the browser).
+    2. Qt WebEngine — Chromium shell but Arch builds often lack proprietary H.264.
+    3. WebKitGTK — MJPEG fallback only.
+
+    Override with ``QA_DASHBOARD_GUI=chrome|qt|gtk``.
+    """
+    forced = (os.environ.get("QA_DASHBOARD_GUI") or "").strip().lower()
+    if forced in {"chrome", "gtk", "qt"}:
+        return forced
+
+    if _find_chrome():
+        return "chrome"
+
+    os.environ.setdefault("QT_API", "pyqt6")
+    try:
+        import qtpy  # noqa: F401
+        from PyQt6.QtWebEngineWidgets import QWebEngineView  # noqa: F401
+
+        return "qt"
+    except Exception:  # noqa: BLE001
+        return "gtk"
+
+
+def _seed_chrome_profile(profile: Path) -> None:
+    """Disable Translate UI and prefer the system (native) title bar."""
+    import json
+
+    default = profile / "Default"
+    default.mkdir(parents=True, exist_ok=True)
+    prefs_path = default / "Preferences"
+    prefs: dict = {}
+    if prefs_path.is_file():
+        try:
+            prefs = json.loads(prefs_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            prefs = {}
+    translate = prefs.setdefault("translate", {})
+    if isinstance(translate, dict):
+        translate["enabled"] = False
+    # custom_chrome_frame=false → Settings “Use system title bar and borders”.
+    # On Wayland/GNOME Mutter has no SSD, so we also force X11 in _run_chrome_app.
+    browser = prefs.setdefault("browser", {})
+    if isinstance(browser, dict):
+        browser["custom_chrome_frame"] = False
+        browser["enable_spellchecking"] = browser.get("enable_spellchecking", True)
+    prefs_path.write_text(json.dumps(prefs), encoding="utf-8")
+
+
+def _run_chrome_app(chrome: str, ui_url: str) -> int:
+    """Open the dashboard in a Chrome app window (blocks until the window closes)."""
+    profile = Path.home() / ".local" / "share" / "qa-dashboard" / "chrome-app"
+    profile.mkdir(parents=True, exist_ok=True)
+    _seed_chrome_profile(profile)
+    # Stable --app URL (no ?v=) so WM class / desktop id stay predictable.
+    app_url = ui_url.split("?", 1)[0].rstrip("/") + "/"
+    # GNOME Mutter (Wayland) only offers client-side decorations for Chrome, so the
+    # window keeps Chrome’s gray title bar. XWayland + system frame uses the native
+    # GNOME title bar while keeping real H.264/WebCodecs.
+    ozone = os.environ.get("QA_DASHBOARD_CHROME_OZONE", "x11").strip().lower() or "x11"
+    cmd = [
+        chrome,
+        f"--user-data-dir={profile}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-features=Translate,TranslateUI,TranslateScript",
+        "--disable-translate",
+        f"--ozone-platform={ozone}",
+        f"--class={CHROME_APP_CLASS}",
+        f"--app={app_url}",
+        "--window-size=1440,900",
+    ]
+    print(f"Desktop GUI backend: chrome ({chrome}, ozone={ozone}, native title bar)", flush=True)
+    try:
+        return int(subprocess.call(cmd))
+    except KeyboardInterrupt:
+        return 0
+
+
+def _run_webview(gui: str, ui_url: str) -> int:
     try:
         import webview
     except ImportError:
@@ -190,27 +284,21 @@ def main() -> int:
         _notify("QA Dashboard", msg)
         return 1
 
-    try:
-        import gi  # noqa: F401  # required by pywebview GTK backend on Linux
+    if gui == "gtk":
+        try:
+            import gi  # noqa: F401
 
-        _configure_gtk_app_id()
-    except ImportError:
-        msg = (
-            "Missing PyGObject (gi). On Arch/CachyOS: sudo pacman -S python-gobject webkit2gtk-4.1\n"
-            "Then recreate the venv with: python3 -m venv --system-site-packages .venv"
-        )
-        print(msg, file=sys.stderr)
-        _notify("QA Dashboard", "Missing python-gobject (see terminal / README).")
-        return 1
-
-    host, port = _server_cfg()
-    base = _base_url(host, port)
-
-    if not _ensure_server(host, port, base):
-        return 1
-
-    # Bust WebKitGTK HTTP cache that otherwise keeps a stale index.html / UI.
-    ui_url = f"{base}/?v={int(time.time())}"
+            _configure_gtk_app_id()
+        except ImportError:
+            msg = (
+                "No Chrome/Chromium, and WebKitGTK (gi) is missing.\n"
+                "Install Google Chrome (preferred for H.264 Live), or:\n"
+                "  .venv/bin/pip install QtPy PyQt6 PyQt6-WebEngine\n"
+                "  sudo pacman -S python-gobject webkit2gtk-4.1"
+            )
+            print(msg, file=sys.stderr)
+            _notify("QA Dashboard", "Missing desktop webview backend (see terminal).")
+            return 1
 
     window = webview.create_window(
         "QA Dashboard",
@@ -220,34 +308,56 @@ def main() -> int:
         min_size=(960, 640),
         background_color="#0a0a0a",
     )
-    # Keep a reference so the window is not GC'd before start().
     assert window is not None
 
-    # private_mode=True (pywebview default) disables localStorage in WebKitGTK,
-    # which blanks the UI (theme script + ThemeToggle throw on boot).
-    # Bump the storage folder when the UI changes so WebKitGTK does not keep a
-    # stale index.html from a previous build (common on desktop).
-    storage = Path.home() / ".local" / "share" / "qa-dashboard" / "webview-v6"
+    storage = Path.home() / ".local" / "share" / "qa-dashboard" / f"webview-{gui}-v1"
     storage.mkdir(parents=True, exist_ok=True)
 
+    print(f"Desktop GUI backend: {gui}", flush=True)
     try:
         webview.start(
-            gui="gtk",
+            gui=gui,
             private_mode=False,
             storage_path=str(storage),
             icon=_resolve_icon(),
         )
     except KeyboardInterrupt:
         return 0
-    except Exception as exc:  # noqa: BLE001 — surface backend errors to the user
-        msg = f"Failed to open desktop window: {exc}"
+    except Exception as exc:  # noqa: BLE001
+        msg = f"Failed to open desktop window ({gui}): {exc}"
         print(msg, file=sys.stderr)
         _notify("QA Dashboard", str(exc))
         return 1
+    return 0
+
+
+def main() -> int:
+    if not (WEB_DIST / "index.html").is_file():
+        msg = "Frontend not built. Run: cd web && npm run build"
+        print(msg, file=sys.stderr)
+        _notify("QA Dashboard", msg)
+        return 1
+
+    gui = _pick_gui()
+
+    host, port = _server_cfg()
+    base = _base_url(host, port)
+
+    if not _ensure_server(host, port, base):
+        return 1
+
+    ui_url = f"{base}/?v={int(time.time())}"
+
+    try:
+        if gui == "chrome":
+            chrome = _find_chrome()
+            if chrome:
+                return _run_chrome_app(chrome, ui_url)
+            print("Chrome/Chromium not found; trying Qt WebEngine…", file=sys.stderr)
+            gui = "qt"
+        return _run_webview(gui, ui_url)
     finally:
         _stop_owned_server()
-
-    return 0
 
 
 if __name__ == "__main__":

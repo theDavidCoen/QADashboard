@@ -2,7 +2,7 @@
 
 Multi-device manual testing dashboard for Android ([scrcpy](https://github.com/Genymobile/scrcpy)) and iOS ([libimobiledevice](https://libimobiledevice.org/)). Local UI with light/dark theme, plus Appearance presets (Default, Liquid Glass, Edge, Custom backgrounds) in Settings.
 
-**Version:** 0.5.1
+**Version:** 0.8.0
 
 ## Requirements
 
@@ -43,9 +43,11 @@ chmod +x install-desktop.sh start-app.sh
 ./install-desktop.sh
 ```
 
-Then open **QA Dashboard** from the app menu (or `./start-app.sh`). That starts the API if needed and opens a native window via [pywebview](https://pywebview.flowrl.com/) (WebKitGTK on Linux).
+Then open **QA Dashboard** from the app menu (or `./start-app.sh`). That starts the API if needed and opens a native window via [pywebview](https://pywebview.flowrl.com/).
 
-**System packages (Arch/CachyOS):** `python-gobject` and `webkit2gtk-4.1` (for the GTK webview). The project venv is created with `--system-site-packages` so `gi` is visible.
+**Desktop engine (Linux):** prefers **Google Chrome `--app=`** (same H.264/WebCodecs Live as the browser). Then Qt WebEngine (often **without** proprietary H.264 on Arch → auto MJPEG). Then WebKitGTK (MJPEG). Force with `QA_DASHBOARD_GUI=chrome|qt|gtk`.
+
+**Optional:** `python-gobject` + `webkit2gtk-4.1` for WebKit fallback; `QtPy`/`PyQt6`/`PyQt6-WebEngine` in the venv for Qt. Venv uses `--system-site-packages` so `gi` is visible.
 
 Development and new features: keep using `./start.sh` + browser (or Vite on `:5173`). The desktop window is only the everyday shell.
 
@@ -165,7 +167,7 @@ Device mockup frames live under `web/public/mockups/` — see [web/public/mockup
 ## Troubleshooting
 
 - **No devices listed:** `adb devices -l` / `idevice_id -l`
-- **Black Android stream:** confirm `scrcpy` works standalone; check `config.yaml` `server_version` (default `4.1` for scrcpy 4.x)
+- **Black Android stream:** confirm `scrcpy` works standalone; check `config.yaml` `server_version` matches installed `scrcpy --version` (currently `5.0.1`)
 - **iOS screenshot fails:** install `libimobiledevice`, unlock the device, re-trust USB
 - **iOS control fails:** install WebDriverAgent on the iPhone (Xcode → `WebDriverAgent.xcodeproj` → run `WebDriverAgentRunner`). Keep Developer Mode on.
 - **App version missing (iOS):** optional `yay -S ideviceinstaller`, or add the bundle ID in `config.yaml` (without ideviceinstaller you still get device name + platform)

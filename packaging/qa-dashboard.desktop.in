@@ -8,5 +8,7 @@ Icon=qa-dashboard
 Terminal=false
 Categories=Development;
 StartupNotify=true
-StartupWMClass=it.davidcoen.qa-dashboard
+# Must match Chromium Wayland app_id for --app=http://127.0.0.1:9470/
+# (Dash to Dock tooltip: "Chrome-127.0.0.1__-Default"). GTK id used by WebKit shell.
+StartupWMClass=Chrome-127.0.0.1__-Default
 Keywords=qa;android;ios;scrcpy;adb;testing;

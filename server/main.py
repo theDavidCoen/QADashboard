@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import subprocess
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
+
+logger = logging.getLogger(__name__)
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
@@ -149,6 +153,15 @@ app = FastAPI(title="QA Dashboard", lifespan=lifespan)
 @app.get("/api/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/api/local-prefs/from-webview")
+async def local_prefs_from_webview() -> dict:
+    """Export WebKitGTK localStorage prefs so Chrome --app can restore appearance."""
+    from .local_prefs import read_webkit_local_prefs
+
+    prefs = read_webkit_local_prefs()
+    return {"prefs": prefs, "count": len(prefs)}
 
 
 @app.get("/api/devices")
@@ -510,17 +523,36 @@ async def action_custom_adb(body: CustomAdbRunBody) -> dict:
     return {"results": [item.to_dict() for item in results]}
 
 
-async def _relay_android(websocket: WebSocket, stream: ScrcpyStream) -> None:
+async def _relay_android(
+    websocket: WebSocket, stream: ScrcpyStream, *, display: str = "h264"
+) -> None:
     await stream.start()
     # Clipboard in the first moments is often a stale sync on connect — don't
     # push those to the PC / peers. Later changes (and Ctrl+C) do sync.
     setattr(stream, "_clipboard_started_at", time.monotonic())
-    await websocket.send_bytes(await stream.config_message())
     loop = asyncio.get_running_loop()
+    stop_jpeg = asyncio.Event()
+    # H.264 mode: send scrcpy session size. JPEG mode: size comes from screencap frames.
+    if display != "jpeg":
+        await websocket.send_bytes(await stream.config_message())
 
     async def pump_video() -> None:
-        async for packet in stream.stream_packets():
+        if display != "jpeg":
+            async for packet in stream.stream_packets():
+                await websocket.send_bytes(packet)
+            return
+
+        # WebKitGTK can't paint WebCodecs VideoFrames to canvas (NV12 → black);
+        # JPEG ImageBitmap works. Transcode the same scrcpy H.264 socket → MJPEG.
+        from .android_jpeg import iter_scrcpy_jpeg_packets
+
+        logger.info("Android stream %s: display=jpeg (scrcpy H.264 → MJPEG)", stream.serial)
+        async for packet in iter_scrcpy_jpeg_packets(stream, stop_event=stop_jpeg):
+            if packet is None:
+                await websocket.send_json({"error": "Android JPEG preview failed"})
+                break
             await websocket.send_bytes(packet)
+        stop_jpeg.set()
 
     async def pump_control_in() -> None:
         while True:
@@ -730,20 +762,45 @@ async def _relay_ios(websocket: WebSocket, stream: IosStream) -> None:
         task.cancel()
 
 
+def _adb_device_present(serial: str) -> bool:
+    """Cheap presence check — avoid full list_devices() (dumpsys) on every WS open."""
+    try:
+        result = subprocess.run(
+            ["adb", "-s", serial, "get-state"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return False
+    return (result.stdout or "").strip() == "device"
+
+
 @app.websocket("/ws/stream/{device_id}")
 async def stream_device(websocket: WebSocket, device_id: str) -> None:
     await websocket.accept()
-    all_devices = await list_devices()
-    device = next((d for d in all_devices if d.id == device_id), None)
-    if device is None:
-        await websocket.close(code=4404)
-        return
+    display = (websocket.query_params.get("display") or "h264").strip().lower()
+    if display not in {"h264", "jpeg"}:
+        display = "h264"
 
     stream: ScrcpyStream | IosStream | None = None
     try:
+        # Prefer Android fast-path: streaming does not need foreground-app probes.
+        loop = asyncio.get_running_loop()
+        if await loop.run_in_executor(None, _adb_device_present, device_id):
+            stream = ScrcpyStream(device_id)
+            await _relay_android(websocket, stream, display=display)
+            return
+
+        all_devices = await list_devices()
+        device = next((d for d in all_devices if d.id == device_id), None)
+        if device is None:
+            await websocket.close(code=4404)
+            return
         if device.platform == "android":
             stream = ScrcpyStream(device_id)
-            await _relay_android(websocket, stream)
+            await _relay_android(websocket, stream, display=display)
         else:
             stream = IosStream(device_id)
             await stream.start()

@@ -7,9 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-10-10
+
+### Added
+
+- **Desktop Chrome app shell** — `server.desktop` prefers `google-chrome --app=` (real H.264/WebCodecs like the browser). Qt WebEngine is second (Arch builds often lack proprietary H.264 → auto MJPEG); WebKitGTK remains last (MJPEG). `QA_DASHBOARD_GUI=chrome|qt|gtk`. Translate UI disabled. First Chrome boot restores appearance/theme from the WebKitGTK profile via `/api/local-prefs/from-webview`. Dock icon match via `Chrome-127.0.0.1__-Default.desktop`. Native GNOME title bar via `--ozone-platform=x11` + `custom_chrome_frame=false` (override with `QA_DASHBOARD_CHROME_OZONE=wayland` if needed).
+- **Android multi-device Live start** — serialize scrcpy bring-up, pause peer USB reads until the new device’s first frame, skip redundant jar push, faster WS device check, and `i-frame-interval=1` (helps Xiaomi/HyperOS on a shared USB hub).
+
 ### Fixed
 
 - **Desktop → device paste** — Ctrl+V no longer prefers a stale peer-device clipboard over a fresher desktop copy (`wl-paste` / paste event).
+- **Android black / frozen Live on WebKitGTK** — WebKit cannot paint WebCodecs `VideoFrame`s; MJPEG path fixes: `markLive("img")`, JPEG→canvas coalesce, less ffmpeg stdin drain.
+- **scrcpy 5.x** — `config.yaml` `server_version` updated to `5.0.1` (was pinned to `4.1`, which refused to start the on-device server).
 
 ## [0.7.0] — 2026-08-05
 
