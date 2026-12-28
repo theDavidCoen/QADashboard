@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1] — 2026-12-28
+
+### Fixed
+
+- **scrcpy client/server version mismatch** — Android Live no longer pins a stale `server_version` from `config.yaml`. The installed client version is detected from `scrcpy --version`, so a distro upgrade (for example `5.0.1` → `5.2`) no longer leaves both devices on a black screen with `The server version does not match the client`.
+
+### Changed
+
+- Removed the hardcoded `scrcpy.server_version` pin from `config.yaml`. Version detection always wins.
+- Detection failure now raises an explicit error instead of falling back to `"4.1"`.
+- A leftover `server_version` key in `config.yaml` is ignored and logged once per process as deprecated.
+- Added a `unittest` suite covering version parsing, detection failures, the deprecation warning, and start-time version reuse.
+
 ## [0.8.0] — 2026-10-10
 
 ### Added
