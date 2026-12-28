@@ -1,8 +1,9 @@
-"""Scrcpy 4.x server bridge: relay H.264 packets over WebSocket."""
+"""Scrcpy server bridge: relay H.264 packets over WebSocket."""
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import random
 import re
 import socket
@@ -12,6 +13,8 @@ import threading
 from pathlib import Path
 
 from .config import load_config
+
+logger = logging.getLogger(__name__)
 
 MSG_CONFIG = 1
 MSG_VIDEO = 2
@@ -33,6 +36,7 @@ _warmup_gate = threading.Event()
 _warmup_gate.set()
 _warmup_owner: str | None = None
 _warmup_owner_lock = threading.Lock()
+_warned_deprecated_server_version = False
 
 
 def get_active_stream(serial: str) -> "ScrcpyStream | None":
@@ -54,9 +58,12 @@ def _detect_scrcpy_version() -> str | None:
             check=False,
             timeout=5,
         )
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError, UnicodeDecodeError):
         return None
-    match = re.search(r"scrcpy\s+(\d+\.\d+(?:\.\d+)?)", result.stdout or result.stderr or "")
+    if result.returncode != 0:
+        return None
+    combined = f"{result.stdout or ''}\n{result.stderr or ''}"
+    match = re.search(r"scrcpy\s+(\d+\.\d+(?:\.\d+)?)", combined)
     return match.group(1) if match else None
 
 
@@ -86,10 +93,28 @@ class ScrcpyStream:
 
     @property
     def server_version(self) -> str:
+        global _warned_deprecated_server_version
         configured = self._cfg.get("server_version")
-        if configured:
-            return str(configured)
-        return _detect_scrcpy_version() or "4.1"
+        if (
+            "server_version" in self._cfg
+            and configured is not None
+            and str(configured).strip() != ""
+            and not _warned_deprecated_server_version
+        ):
+            logger.warning(
+                "Ignoring deprecated server_version in config.yaml; "
+                "the installed scrcpy version is detected automatically via "
+                "'scrcpy --version'."
+            )
+            _warned_deprecated_server_version = True
+        detected = _detect_scrcpy_version()
+        if detected is None:
+            raise RuntimeError(
+                "scrcpy version detection failed: could not detect installed "
+                "scrcpy version via 'scrcpy --version'. Ensure scrcpy is "
+                "installed and available in PATH."
+            )
+        return detected
 
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
@@ -134,6 +159,9 @@ class ScrcpyStream:
                         _warmup_gate.set()
 
     def _start_blocking_locked(self) -> None:
+        # Resolve once before any ADB/jar side effects so a detection failure
+        # surfaces directly and a later detect cannot mask a start error.
+        version = self.server_version
         jar = Path(self.server_jar)
         if not jar.exists():
             raise FileNotFoundError(f"scrcpy server jar not found: {jar}")
@@ -189,7 +217,7 @@ class ScrcpyStream:
         server_args = " ".join(
             part
             for part in [
-                self.server_version,
+                version,
                 f"scid={self._scid}",
                 "audio=false",
                 "cleanup=false",
@@ -248,7 +276,7 @@ class ScrcpyStream:
         except Exception as exc:
             self._server_log = self._drain_server_log()
             hint = self._server_log.strip() or str(exc)
-            raise RuntimeError(f"scrcpy start failed (client {self.server_version}): {hint}") from exc
+            raise RuntimeError(f"scrcpy start failed (client {version}): {hint}") from exc
 
     def _drain_server_log(self) -> str:
         proc = self._server_proc

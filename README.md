@@ -2,7 +2,7 @@
 
 Multi-device manual testing dashboard for Android ([scrcpy](https://github.com/Genymobile/scrcpy)) and iOS ([libimobiledevice](https://libimobiledevice.org/)). Local UI with light/dark theme, plus Appearance presets (Default, Liquid Glass, Edge, Custom backgrounds) in Settings.
 
-**Version:** 0.8.0
+**Version:** 0.8.1
 
 ## Requirements
 
@@ -145,7 +145,7 @@ Edit `config.yaml`:
 | Key | Purpose |
 |-----|---------|
 | `server.host` / `server.port` | Bind address (default **`127.0.0.1:9470`** — keep loopback only; see [Never online](#never-online)) |
-| `scrcpy.*` | Stream quality (`max_size` default **1080**, `bit_rate`, `max_fps`, server jar/version) |
+| `scrcpy.*` | Stream quality (`max_size` default **1080**, `bit_rate`, `max_fps`) and scrcpy server jar path. The client version is detected automatically from `scrcpy --version`. |
 | `ios.screenshot_fps` | iOS refresh rate (default 8 fps) |
 | `apps.edge.*` / `apps.edge_develop.*` | Package / bundle IDs for labels and launch |
 | `chrome.android` | Chrome package for PWA / URL open |
@@ -167,7 +167,7 @@ Device mockup frames live under `web/public/mockups/` — see [web/public/mockup
 ## Troubleshooting
 
 - **No devices listed:** `adb devices -l` / `idevice_id -l`
-- **Black Android stream:** confirm `scrcpy` works standalone; check `config.yaml` `server_version` matches installed `scrcpy --version` (currently `5.0.1`)
+- **Black Android stream:** confirm `scrcpy` works standalone. The dashboard auto-detects the client version from `scrcpy --version`; the `scrcpy` binary in `PATH` must match the configured `server_jar`. After upgrading `scrcpy`, restart streams or the dashboard so the new version is picked up.
 - **iOS screenshot fails:** install `libimobiledevice`, unlock the device, re-trust USB
 - **iOS control fails:** install WebDriverAgent on the iPhone (Xcode → `WebDriverAgent.xcodeproj` → run `WebDriverAgentRunner`). Keep Developer Mode on.
 - **App version missing (iOS):** optional `yay -S ideviceinstaller`, or add the bundle ID in `config.yaml` (without ideviceinstaller you still get device name + platform)
